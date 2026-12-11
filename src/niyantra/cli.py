@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import getpass
+import unicodedata
 import os
 import sys
 from contextlib import AsyncExitStack
@@ -14,6 +14,7 @@ import anyio
 from . import __version__
 from . import config as cfgmod
 from .audit import AuditLog
+from . import ops
 from .policy import tool_fingerprint
 from .store import Store
 
@@ -30,7 +31,21 @@ def _open(args):
 
 
 def _who(args) -> str:
-    return getattr(args, "by", None) or getpass.getuser()
+    return ops.operator()
+
+
+def safe(text: object) -> str:
+    """Show control characters and invisible Unicode (bidi overrides, zero-width) as visible
+    codes, so a tool server or an agent cannot hide text from the person reviewing it."""
+    out = []
+    for ch in str(text):
+        if ch in "\n\t":
+            out.append(ch)
+        elif unicodedata.category(ch) in ("Cc", "Cf", "Co", "Cs"):
+            out.append(f"<U+{ord(ch):04X}>")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def cmd_init(args) -> int:
@@ -110,7 +125,7 @@ def cmd_inventory(args) -> int:
                     fp = tool_fingerprint(t.name, t.description, t.input_schema)
                     p = store.pinned(name, t.name)
                     state = "reviewed" if p == fp else ("CHANGED since review" if p else "new, not reviewed")
-                    print(f"  - {t.name}: {state}")
+                    print(safe(f"  - {t.name}: {state}"))
 
     anyio.run(go)
     return 0
@@ -131,9 +146,13 @@ def cmd_pin(args) -> int:
             print("no matching tools")
             return 1
         for t in chosen:
-            print(f"\n== {args.server}.{t.name}\n{t.description or '(no description)'}\ninputs: {t.input_schema}")
+            print(safe(f"\n== {args.server}.{t.name}\n{t.description or '(no description)'}\ninputs: {t.input_schema}"))
         if not args.yes:
-            answer = input(f"\nApprove these {len(chosen)} tool descriptions for use? [y/N] ").strip().lower()
+            try:
+                answer = input(f"\nApprove these {len(chosen)} tool descriptions for use? [y/N] ").strip().lower()
+            except EOFError:
+                print("\nNo terminal to confirm in; re-run with --yes after reading the descriptions above.")
+                return 1
             if answer != "y":
                 print("Nothing pinned.")
                 return 1
@@ -153,52 +172,41 @@ def cmd_approvals(args) -> int:
     if not pending:
         print("No pending approvals.")
     for a in pending:
-        print(f"{a.id}  agent={a.agent}  {a.server}.{a.tool}  args={a.args_json}")
+        print(safe(f"{a.id}  agent={a.agent}  {a.server}.{a.tool}  args={a.args_json}"))
     return 0
 
 
 def _decide(args, approve: bool) -> int:
     _, store, audit = _open(args)
-    a = store.decide(args.id, approve, _who(args))
-    if a is None:
-        print(f"No pending request '{args.id}' (it may have expired after 15 minutes, or was already decided).")
-        return 1
-    audit.append("approval_decided", id=a.id, agent=a.agent, server=a.server, tool=a.tool,
-                 approved=approve, by=_who(args))
-    print(f"{'Approved' if approve else 'Denied'} {a.id}: {a.agent} -> {a.server}.{a.tool} {a.args_json}")
+    a = ops.decide(store, audit, args.id, approve, _who(args), args.note or "")
+    print(safe(f"{'Approved' if approve else 'Denied'} {a.id} as {_who(args)}: {a.agent} -> {a.server}.{a.tool} {a.args_json}"))
     return 0
 
 
 def cmd_kill(args) -> int:
-    _, store, audit = _open(args)
-    store.kill(args.agent, args.reason, _who(args))
-    audit.append("agent_stopped", agent=args.agent, reason=args.reason, by=_who(args))
+    cfg, store, audit = _open(args)
+    ops.kill(cfg, store, audit, args.agent, args.reason, _who(args))
     print(f"Stopped {args.agent}. Every tool call is refused until 'niyantra revive {args.agent}'.")
     return 0
 
 
 def cmd_revive(args) -> int:
-    _, store, audit = _open(args)
-    if not store.revive(args.agent):
-        print(f"{args.agent} was not stopped.")
-        return 1
-    audit.append("agent_revived", agent=args.agent, by=_who(args))
+    cfg, store, audit = _open(args)
+    ops.revive(cfg, store, audit, args.agent, _who(args))
     print(f"Revived {args.agent}.")
     return 0
 
 
 def cmd_revoke(args) -> int:
-    _, store, audit = _open(args)
-    n = store.revoke_tokens(args.agent)
-    store.kill(args.agent, "credentials revoked", _who(args))
-    audit.append("credentials_revoked", agent=args.agent, count=n, by=_who(args))
+    cfg, store, audit = _open(args)
+    n = ops.revoke(cfg, store, audit, args.agent, _who(args))
     print(f"Revoked {n} credential(s) and stopped {args.agent}. Issue a new one with 'niyantra token', then revive.")
     return 0
 
 
 def cmd_verify(args) -> int:
     _, _, audit = _open(args)
-    v = audit.verify()
+    v = audit.verify(anchor=args.anchor)
     print(f"{'OK' if v.ok else 'BROKEN'}: {v.entries} entries, {v.first_ts or '-'} to {v.last_ts or '-'}")
     if not v.ok:
         print(f"problem: {v.problem}")
@@ -276,23 +284,20 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("server")
     sp.add_argument("--tool", action="append", help="only these tools (repeatable)")
     sp.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
-    sp.add_argument("--by")
     add("approvals", cmd_approvals, "list requests waiting for a person")
     for name, ok in (("approve", True), ("deny", False)):
         sp = add(name, lambda a, ok=ok: _decide(a, ok), f"{name} a waiting request")
         sp.add_argument("id")
-        sp.add_argument("--by")
+        sp.add_argument("--note", help="why (saved in the audit log)")
     sp = add("kill", cmd_kill, "emergency stop: refuse every tool call from an agent")
     sp.add_argument("agent")
     sp.add_argument("--reason", required=True)
-    sp.add_argument("--by")
     sp = add("revive", cmd_revive, "allow a stopped agent to run again")
     sp.add_argument("agent")
-    sp.add_argument("--by")
     sp = add("revoke", cmd_revoke, "revoke all of an agent's credentials and stop it")
     sp.add_argument("agent")
-    sp.add_argument("--by")
-    add("verify", cmd_verify, "check the audit log has not been altered")
+    add("verify", cmd_verify, "check the audit log has not been altered").add_argument(
+        "--anchor", help="a head hash you saved earlier; checks it is still in the log")
     add("selftest", cmd_selftest, "run CERT-In 10.4 agent attacks against the controls").add_argument("--out")
     sp = add("evidence", cmd_evidence, "write an evidence pack for an auditor")
     sp.add_argument("--out", default="evidence")
@@ -304,6 +309,9 @@ def main(argv: list[str] | None = None) -> int:
         return args.fn(args)
     except cfgmod.ConfigError as e:
         print(f"policy error: {e}", file=sys.stderr)
+        return 1
+    except ops.OpError as e:
+        print(f"niyantra: {e}", file=sys.stderr)
         return 1
     except ServerStartError as e:
         print(f"niyantra: {e}", file=sys.stderr)

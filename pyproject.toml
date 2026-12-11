@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "niyantra"
-version = "0.1.0"
+version = "0.1.1"
 description = "An MCP gateway that puts identity, permissions, approvals, a kill switch and tamper-evident logs between AI agents and their tools, with evidence mapped to CERT-In's AI audit guidelines."
 readme = "README.md"
 license = "Apache-2.0"

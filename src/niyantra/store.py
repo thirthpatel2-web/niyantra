@@ -125,19 +125,37 @@ class Store:
         )
         return self.get_approval(aid)  # type: ignore[return-value]
 
-    def consume_approval(self, req_hash: str) -> Approval | None:
-        """Use an approved request exactly once. Returns it, or None if none is approved."""
+    def consume_approval(self, req_hash: str, verify=None) -> Approval | None:
+        """Use an approved request exactly once. `verify(id)` must confirm the decision is genuine."""
         self._expire()
+        rows = self.db.execute(
+            "SELECT id FROM approvals WHERE req_hash=? AND status='approved' ORDER BY decided", (req_hash,)
+        ).fetchall()
+        for (aid,) in rows:
+            if verify is not None and not verify(aid):
+                continue
+            cur = self.db.execute(
+                "UPDATE approvals SET status='used', used=? WHERE id=? AND status='approved'", (self.clock(), aid)
+            )
+            if cur.rowcount == 1:
+                return self.get_approval(aid)
+        return None
+
+    def recent_denial(self, req_hash: str) -> Approval | None:
         row = self.db.execute(
-            "SELECT id FROM approvals WHERE req_hash=? AND status='approved' ORDER BY decided LIMIT 1",
-            (req_hash,),
+            "SELECT * FROM approvals WHERE req_hash=? AND status='denied' AND decided>=? ORDER BY decided DESC LIMIT 1",
+            (req_hash, self.clock() - APPROVAL_TTL),
         ).fetchone()
-        if not row:
-            return None
-        cur = self.db.execute(
-            "UPDATE approvals SET status='used', used=? WHERE id=? AND status='approved'", (self.clock(), row[0])
-        )
-        return self.get_approval(row[0]) if cur.rowcount == 1 else None
+        return Approval(*row) if row else None
+
+    def pending_count(self, agent: str) -> int:
+        self._expire()
+        return self.db.execute("SELECT COUNT(*) FROM approvals WHERE agent=? AND status='pending'", (agent,)).fetchone()[0]
+
+    def has_pending(self, req_hash: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM approvals WHERE req_hash=? AND status='pending'", (req_hash,)
+        ).fetchone() is not None
 
     def decide(self, aid: str, approve: bool, by: str) -> Approval | None:
         self._expire()

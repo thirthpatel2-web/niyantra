@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import json
-import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,7 +19,16 @@ def _iso(t: float | None) -> str:
 
 def build(cfg: Config, store: Store, audit: AuditLog, out: Path, selftest_md: str | None) -> Path:
     out.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(cfg.path, out / "policy.toml")
+    # The raw policy may hold secrets in server env values, so it is not copied; its hash is
+    # recorded instead, and every logged call carries the hash of the policy in force.
+    policy = {
+        "file": cfg.path.name, "sha256": cfg.sha256, "log_retention_days": cfg.retention_days,
+        "log_arguments": cfg.log_arguments, "redact_keys": list(cfg.redact_keys),
+        "servers": {s.name: {"command": s.command, "args": list(s.args), "env": {k: "[redacted]" for k in s.env},
+                             "owner": s.owner, "approved_by": s.approved_by, "approved_on": s.approved_on}
+                    for s in cfg.servers.values()},
+    }
+    (out / "policy.json").write_text(json.dumps(policy, indent=2), encoding="utf-8")
 
     agents = [
         {
@@ -50,11 +58,12 @@ def build(cfg: Config, store: Store, audit: AuditLog, out: Path, selftest_md: st
         for a in store.approvals():
             w.writerow([a.id, a.agent, a.server, a.tool, a.args_json, _iso(a.created), a.status, a.decided_by or "", _iso(a.decided), _iso(a.used)])
 
-    with (out / "stopped-agents.csv").open("w", newline="", encoding="utf-8") as f:
+    with (out / "stop-and-revoke-history.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["agent", "stopped_utc", "reason", "by"])
-        for agent, t, reason, by in store.kills():
-            w.writerow([agent, _iso(t), reason, by])
+        w.writerow(["utc", "event", "agent", "by", "reason"])
+        for e in audit.entries():
+            if e["event"] in ("agent_stopped", "agent_revived", "credentials_revoked", "token_created"):
+                w.writerow([e["ts"], e["event"], e.get("agent", ""), e.get("by", ""), e.get("reason", "")])
 
     n = audit.export_jsonl(out / "audit-log.jsonl")
     v = audit.verify()
@@ -73,23 +82,23 @@ def build(cfg: Config, store: Store, audit: AuditLog, out: Path, selftest_md: st
     ok = "Yes" if v.ok else f"NO: {v.problem}"
     rows = [
         ("A1, A2, X1", "Agent identity, owner and purpose", "agents.json", f"{len(agents)} agents registered"),
-        ("A3, A4, A5, M3", "Approved tools, argument limits, budgets", "agents.json, policy.toml", "per agent"),
-        ("A6", "No automatic permission inheritance", "connections.json (env_keys)", "tool servers receive only listed variables"),
-        ("A7", "Human approval for risky actions", "approvals.csv", f"{len(store.approvals())} approval records"),
-        ("A8, M5, X8", "Every call and result logged", "audit-log.jsonl", f"{n} entries"),
+        ("A3, A4, A5, M3", "Approved tools, argument limits, budgets", "agents.json, policy.json", "configured limits; enforcement shown in audit-log.jsonl decisions"),
+        ("A6", "No automatic permission inheritance", "policy.json (servers.env)", "tool servers receive only listed variables plus the MCP SDK's short safe list"),
+        ("A7", "Human approval for risky actions", "approvals.csv, audit-log.jsonl", f"{len(store.approvals())} approval records; approver = OS account that ran the command"),
+        ("A8, M5", "Calls through the gateway and their results logged", "audit-log.jsonl", f"{n} entries; tool outputs logged as hash and length only"),
         ("A9, L2", "Log protected against changes", "audit-log.jsonl + head hash below", f"chain verified: {ok}"),
-        ("A10, A11, A13", "Emergency stop, credential revocation, no auto-restart", "stopped-agents.csv, audit-log.jsonl", "see kill/revoke events"),
-        ("M1, M2, M6", "Approved inventory of tool connections, reviewed before use", "connections.json", f"{len(inventory)} servers, {len(pins)} reviewed tools"),
+        ("A10, A11, A13", "Emergency stop, credential revocation, no auto-restart", "stop-and-revoke-history.csv", "history from the audit log"),
+        ("M1, M6", "Approved inventory of tool connections, reviewed before use", "connections.json", f"{len(inventory)} servers, {len(pins)} reviewed tools"),
         ("M4", "Tool descriptions validated against what was reviewed", "connections.json (fingerprint)", "changed tools are hidden and refused"),
-        ("L1", "Logs kept 180 days", "policy.toml", f"retention set to {cfg.retention_days} days; log covers {days if days is not None else 0} days so far"),
-        ("10.4", "Agent security tests", "selftest.md" if selftest_md else "(run with --selftest)", "see report"),
+        ("L1", "Logs kept 180 days", "policy.json", f"retention set to {cfg.retention_days} days; log covers {days if days is not None else 0} days so far"),
+        ("10.4", "Agent security tests (mechanism test on a demo policy, not your system)", "selftest.md" if selftest_md else "(run with --selftest)", "see report"),
     ]
     md = [
         "# AI agent controls: evidence pack",
         "",
         f"Generated (UTC): {datetime.now(timezone.utc).isoformat(timespec='seconds')} by niyantra {__version__}",
         "",
-        "Mapped to CERT-In AI Security Auditing Guidelines v1.0 (CISG-2026-04, 4 Nov 2026), sections 9.7, 9.9 and 10.4.",
+        "Mapped to CERT-In AI Security Auditing Guidelines v1.0 (4 Nov 2026), sections 9.7 and 10.4.",
         "IDs refer to the niyantra checklist (docs/cert-in-checklist.md).",
         "",
         "| ID | Requirement | Evidence file | Status |",
@@ -100,6 +109,7 @@ def build(cfg: Config, store: Store, audit: AuditLog, out: Path, selftest_md: st
         "",
         f"- Entries: {v.entries}; first: {v.first_ts or '-'}; last: {v.last_ts or '-'}",
         f"- Chain verified: {ok}",
+        f"- Policy file in force now: `{cfg.sha256}` (each logged call records the policy hash it ran under)",
         f"- **Head hash: `{v.head}`**",
         "",
         "Record this head hash outside this machine (for example, email it to your auditor). A later pack whose",
@@ -110,6 +120,11 @@ def build(cfg: Config, store: Store, audit: AuditLog, out: Path, selftest_md: st
         *[f"- {k}: {c}" for k, c in sorted(counts.items())],
         "",
         "## Not covered by this tool",
+        "",
+        "- Not evidenced in v0.1: authentication of remote tool servers (M2; stdio only), rollback (A12),",
+        "  multi-agent delegation controls (section 9.9), time synchronisation of the host clock, and log",
+        "  storage location. Approvers are identified by OS account, not by individual sign-in.",
+        "- Calls that do not pass through this gateway are not seen or logged.",
         "",
         "Risk tiering, model testing, RAG, data governance, incident reporting to CERT-In within 6 hours, and the",
         "organisational policies in sections 5-8 of the guidelines. This pack is evidence for an auditor; it is not",
