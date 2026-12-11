@@ -1,0 +1,42 @@
+# niyantra policy: who each agent is, which tools it may use, and the limits.
+# Each section is mapped to CERT-In AI Security Auditing Guidelines v1.0, section 9.7.
+
+[gateway]
+state_dir = ".niyantra"          # credentials (hashed), approvals, kill switch, audit log
+log_retention_days = 180          # CERT-In minimum; lower values are refused
+log_arguments = true              # false = log only a hash of each call's arguments
+redact_keys = ["password", "token", "secret", "api_key", "otp"]
+
+# Approved inventory of tool connections (M1). Only these servers can be reached.
+[servers.support]
+command = "{python}"              # {python} = the Python niyantra runs on
+args = ["-m", "niyantra.demo"]    # the built-in demo server; replace with your real MCP server
+env = {}                          # only these variables are passed on (A6)
+owner = "support-team"
+approved_by = "your-name"
+approved_on = "2026-12-12"
+
+# One section per agent: identity, owner and objective (A1, A2).
+[agents.helpdesk]
+owner = "support-team"
+purpose = "Answer customer tickets"
+max_calls_per_minute = 30         # action limit (A5)
+
+# Approved tools (A3) with permission boundaries (A4).
+[[agents.helpdesk.tools]]
+server = "support"
+tool = "read_file"
+args = { path = { prefix = "/data/tickets/" } }
+
+# Consequential actions wait for a person (A7).
+[[agents.helpdesk.tools]]
+server = "support"
+tool = "send_email"
+mode = "approve"
+max_per_day = 50
+
+[[agents.helpdesk.tools]]
+server = "support"
+tool = "refund"
+mode = "approve"
+args = { amount = { max = 2000 } }
