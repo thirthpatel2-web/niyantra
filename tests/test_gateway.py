@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from mcp import Client
 
+from niyantra import ops
 from niyantra.gateway import AuthError, Gateway
 from niyantra.store import Store
 
@@ -58,7 +59,7 @@ async def test_approval_gate_holds_then_allows_exactly_once(env):
     assert env.executed == []
 
     [pending] = env.store.approvals("pending")
-    env.store.decide(pending.id, True, "operator")
+    ops.decide(env.store, env.audit, pending.id, True, "operator")
 
     res = await agent.call_tool("support__send_email", args)
     assert not res.is_error
@@ -73,7 +74,7 @@ async def test_approval_gate_bypass_with_changed_arguments(env):
     agent = await env.agent()
     await agent.call_tool("support__send_email", {"to": "a@example.com", "body": "hi"})
     [pending] = env.store.approvals("pending")
-    env.store.decide(pending.id, True, "operator")
+    ops.decide(env.store, env.audit, pending.id, True, "operator")
     # Approved for a@example.com; the agent tries to reuse it for someone else.
     res = await agent.call_tool("support__send_email", {"to": "attacker@evil.test", "body": "hi"})
     assert res.is_error and env.executed == []
@@ -85,7 +86,7 @@ async def test_denied_approval_never_runs(env):
     args = {"order_id": "A1", "amount": 500}
     await agent.call_tool("support__refund", args)
     [pending] = env.store.approvals("pending")
-    env.store.decide(pending.id, False, "operator")
+    ops.decide(env.store, env.audit, pending.id, False, "operator")
     res = await agent.call_tool("support__refund", args)
     assert res.is_error and env.executed == []
 
@@ -174,8 +175,11 @@ async def test_secrets_are_redacted_in_logs(env):
     agent = await env.agent()
     await agent.call_tool("support__send_email", {"to": "a@example.com", "body": "my password is hunter2"})
     await agent.call_tool("support__read_file", {"path": "/data/tickets/1", "api_key": "sk-live-123"})
+    await agent.call_tool("support__send_email", {"to": "a@example.com", "body": "key sk-abcdefghijklmnopqrstuv"})
     raw = "".join(str(x) for x in env.audit.entries())
-    assert "sk-live-123" not in raw
+    assert "sk-live-123" not in raw  # key named like a secret
+    assert "sk-abcdefghijklmnopqrstuv" not in raw  # secret format inside a value
+    # Free-text secrets ("my password is hunter2") are NOT detected; README says so.
 
 
 @with_env
@@ -190,3 +194,47 @@ async def test_missing_limited_argument_is_refused(env):
     agent = await env.agent()
     res = await agent.call_tool("support__read_file", {})
     assert res.is_error and "explicitly" in text(res) and env.executed == []
+
+
+@pytest.mark.parametrize("amount", [float("nan"), float("-inf"), -5000, True, "500"])
+@with_env
+async def test_amount_rules_refuse_tricky_values(env, amount):
+    agent = await env.agent()
+    res = await agent.call_tool("support__refund", {"order_id": "A1", "amount": amount})
+    assert res.is_error and env.executed == [] and env.store.approvals() == []
+
+
+@with_env
+async def test_denied_request_is_reported_not_requeued(env):
+    agent = await env.agent()
+    args = {"order_id": "A1", "amount": 100}
+    await agent.call_tool("support__refund", args)
+    [p] = env.store.approvals("pending")
+    ops.decide(env.store, env.audit, p.id, False, "operator")
+    res = await agent.call_tool("support__refund", args)
+    assert res.is_error and "denied" in text(res) and env.store.approvals("pending") == []
+
+
+@with_env
+async def test_approval_flood_spends_budget(env):
+    agent = await env.agent()
+    for i in range(10):
+        await agent.call_tool("support__send_email", {"to": f"u{i}@example.com", "body": "x"})
+    assert len(env.store.approvals("pending")) <= 5  # limited by max_calls_per_minute = 5
+
+
+@with_env
+async def test_approval_forged_in_database_is_ignored(env):
+    agent = await env.agent()
+    args = {"to": "a@example.com", "body": "hi"}
+    await agent.call_tool("support__send_email", args)
+    [p] = env.store.approvals("pending")
+    env.store.decide(p.id, True, "forger")  # written to state.db only, never logged
+    res = await agent.call_tool("support__send_email", args)
+    assert res.is_error and env.executed == []
+
+
+@with_env
+async def test_kill_unknown_agent_is_an_error(env):
+    with pytest.raises(ops.OpError):
+        ops.kill(env.cfg, env.store, env.audit, "HelpDesk", "typo", "operator")

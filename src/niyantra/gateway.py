@@ -14,12 +14,14 @@ from typing import Any, Callable
 from mcp import Client, StdioServerParameters, types
 from mcp.server import Server
 
+from . import __version__
 from .audit import AuditLog
 from .config import SEP, Config, ServerConn
 from .policy import Engine, tool_fingerprint
 from .store import Store
 
 Connector = Callable[[ServerConn], Client]
+MAX_PAGES = 50
 
 
 def stdio_connector(conn: ServerConn) -> Client:
@@ -59,17 +61,22 @@ class Gateway:
         for name in sorted({g.server for g in self.agent.tools}):
             self.upstreams[name] = await stack.enter_async_context(self.connect(self.cfg.servers[name]))
         self.audit.append("session_start", agent=self.agent.id, session=self.session, pid=os.getpid(),
-                          servers=sorted(self.upstreams))
+                          servers=sorted(self.upstreams), policy_sha256=self.cfg.sha256)
 
     async def live_tools(self, server: str) -> dict[str, types.Tool]:
         tools: dict[str, types.Tool] = {}
         cursor = None
-        while True:
+        for _ in range(MAX_PAGES):
             res = await self.upstreams[server].list_tools(cursor=cursor, cache_mode="bypass")
-            tools.update({t.name: t for t in res.tools})
+            for t in res.tools:
+                if t.name in tools:  # a server listing one name twice is ambiguous: offer neither
+                    tools[t.name] = None  # type: ignore[assignment]
+                else:
+                    tools[t.name] = t
             cursor = getattr(res, "next_cursor", None)
             if not cursor:
-                return tools
+                return {k: v for k, v in tools.items() if v is not None}
+        raise RuntimeError(f"server '{server}' returned more than {MAX_PAGES} pages of tools")
 
     async def list_tools(self) -> list[types.Tool]:
         out = []
@@ -105,7 +112,12 @@ class Gateway:
 
         live, schema = None, None
         if server in self.upstreams:
-            t = (await self.live_tools(server)).get(tool)
+            try:
+                t = (await self.live_tools(server)).get(tool)
+            except Exception as e:
+                self.audit.append("tool_call", agent=self.agent.id, server=server, tool=tool, allowed=False,
+                                  decision="SERVER_ERROR", reason=str(e)[:200], session=self.session)
+                return _error(f"could not read the tool list from '{server}'")
             if t:
                 live, schema = tool_fingerprint(t.name, t.description, t.input_schema), t.input_schema
 
@@ -127,6 +139,6 @@ class Gateway:
         async def on_call(ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
             return await self.call_tool(params.name, params.arguments or {})
 
-        return Server("niyantra", version="0.1.0",
+        return Server("niyantra", version=__version__,
                       instructions=f"Tools for agent '{self.agent.id}', governed by niyantra.",
                       on_list_tools=on_list, on_call_tool=on_call)

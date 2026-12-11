@@ -26,6 +26,7 @@ class ArgRule:
     prefix: str | None = None  # string must start with this (paths are normalised first)
     one_of: tuple[Any, ...] | None = None  # value must be one of these
     max: float | None = None  # number must be <= this
+    min: float | None = None  # number must be >= this
     max_length: int | None = None  # string length must be <= this
 
 
@@ -80,6 +81,12 @@ class Config:
     agents: dict[str, Agent]
     raw_text: str
 
+    @property
+    def sha256(self) -> str:
+        import hashlib
+
+        return hashlib.sha256(self.raw_text.encode("utf-8")).hexdigest()
+
 
 def _req(d: dict[str, Any], key: str, where: str) -> Any:
     if key not in d or d[key] in ("", None):
@@ -87,16 +94,39 @@ def _req(d: dict[str, Any], key: str, where: str) -> Any:
     return d[key]
 
 
-def _arg_rule(d: dict[str, Any], where: str) -> ArgRule:
-    unknown = set(d) - {"prefix", "one_of", "max", "max_length"}
+def _only(d: dict[str, Any], allowed: set[str], where: str) -> None:
+    """Refuse unknown keys: a typo such as 'max_per_dya' must not silently remove a limit."""
+    unknown = sorted(set(d) - allowed)
     if unknown:
-        raise ConfigError(f"{where}: unknown rule keys {sorted(unknown)}")
+        raise ConfigError(f"{where}: unknown keys {unknown} (allowed: {sorted(allowed)})")
+
+
+def _num(v: Any, where: str, integer: bool = False) -> Any:
+    ok = isinstance(v, int) if integer else isinstance(v, (int, float))
+    if not ok or isinstance(v, bool):
+        raise ConfigError(f"{where}: must be a {'whole number' if integer else 'number'} (got {v!r})")
+    return v
+
+
+def _str(v: Any, where: str) -> str:
+    if not isinstance(v, str):
+        raise ConfigError(f"{where}: must be text in quotes (got {v!r})")
+    return v
+
+
+def _arg_rule(d: Any, where: str) -> ArgRule:
+    if not isinstance(d, dict):
+        raise ConfigError(f"{where}: must be a table such as {{ max = 2000 }}")
+    _only(d, {"prefix", "one_of", "max", "min", "max_length"}, where)
     one_of = d.get("one_of")
+    if one_of is not None and not isinstance(one_of, list):
+        raise ConfigError(f"{where}.one_of: must be a list such as [\"a\", \"b\"] (got {one_of!r})")
     return ArgRule(
-        prefix=d.get("prefix"),
+        prefix=_str(d["prefix"], f"{where}.prefix") if "prefix" in d else None,
         one_of=tuple(one_of) if one_of is not None else None,
-        max=d.get("max"),
-        max_length=d.get("max_length"),
+        max=_num(d["max"], f"{where}.max") if "max" in d else None,
+        min=_num(d["min"], f"{where}.min") if "min" in d else None,
+        max_length=_num(d["max_length"], f"{where}.max_length", integer=True) if "max_length" in d else None,
     )
 
 
@@ -108,17 +138,20 @@ def load(path: str | Path) -> Config:
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{path.name}: {e}") from e
 
+    _only(data, {"gateway", "servers", "agents"}, path.name)
     gw = data.get("gateway", {})
-    state_dir = Path(gw.get("state_dir", ".niyantra"))
+    _only(gw, {"state_dir", "log_retention_days", "log_arguments", "redact_keys"}, "gateway")
+    state_dir = Path(_str(gw.get("state_dir", ".niyantra"), "gateway.state_dir"))
     if not state_dir.is_absolute():
         state_dir = path.parent / state_dir
-    retention = int(gw.get("log_retention_days", 180))
+    retention = _num(gw.get("log_retention_days", 180), "gateway.log_retention_days", integer=True)
     if retention < 180:
         raise ConfigError("gateway.log_retention_days must be at least 180 (CERT-In minimum)")
 
     servers: dict[str, ServerConn] = {}
     for name, s in data.get("servers", {}).items():
         where = f"servers.{name}"
+        _only(s, {"command", "args", "env", "owner", "approved_by", "approved_on", "cwd"}, where)
         if SEP in name:
             raise ConfigError(f"{where}: server names may not contain '{SEP}'")
         servers[name] = ServerConn(
@@ -135,10 +168,12 @@ def load(path: str | Path) -> Config:
     agents: dict[str, Agent] = {}
     for aid, a in data.get("agents", {}).items():
         where = f"agents.{aid}"
+        _only(a, {"owner", "purpose", "max_calls_per_minute", "tools"}, where)
         grants = []
         seen = set()
         for i, t in enumerate(a.get("tools", [])):
             tw = f"{where}.tools[{i}]"
+            _only(t, {"server", "tool", "mode", "max_per_day", "args"}, tw)
             server, tool = _req(t, "server", tw), _req(t, "tool", tw)
             if server not in servers:
                 raise ConfigError(f"{tw}: server '{server}' is not in the approved [servers] inventory")
@@ -153,7 +188,7 @@ def load(path: str | Path) -> Config:
                     server=server,
                     tool=tool,
                     mode=mode,
-                    max_per_day=t.get("max_per_day"),
+                    max_per_day=_num(t["max_per_day"], f"{tw}.max_per_day", integer=True) if "max_per_day" in t else None,
                     args={k: _arg_rule(v, f"{tw}.args.{k}") for k, v in t.get("args", {}).items()},
                 )
             )
@@ -161,7 +196,7 @@ def load(path: str | Path) -> Config:
             id=aid,
             owner=_req(a, "owner", where),
             purpose=_req(a, "purpose", where),
-            max_calls_per_minute=int(a.get("max_calls_per_minute", 30)),
+            max_calls_per_minute=_num(a.get("max_calls_per_minute", 30), f"{where}.max_calls_per_minute", integer=True),
             tools=tuple(grants),
         )
 

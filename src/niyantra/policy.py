@@ -3,23 +3,36 @@
 Order of checks for every tool call (first failure wins):
   1. kill switch           (A10, A13)
   2. tool is granted        (A3, M3)
-  3. tool fingerprint       (M4 changed description, M6 not yet approved)
+  3. tool fingerprint       (M4 changed description, M6 not yet reviewed)
   4. argument boundaries    (A4)
   5. budgets                (A5)
   6. human approval gate    (A7)
-Every decision, allowed or not, is written to the audit log (A8).
+Every decision, allowed or not, is written to the audit log (A8), together with
+the hash of the policy file that was in force.
 """
 
 from __future__ import annotations
 
+import math
 import posixpath
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from .audit import AuditLog, canonical
 from .config import ArgRule, Config
 from .store import Store, sha256
+
+MAX_PENDING_PER_AGENT = 20
+
+# Common credential formats, redacted wherever they appear inside logged values.
+SECRET_PATTERNS = re.compile(
+    r"(sk-[A-Za-z0-9_\-]{16,}|sk_live_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}"
+    r"|nyt_[A-Za-z0-9_\-]{20,}|xox[abpr]-[A-Za-z0-9\-]{10,}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]+"
+    r"|(?i:bearer)\s+[A-Za-z0-9._\-]{16,})"
+)
 
 
 def tool_fingerprint(name: str, description: str | None, input_schema: dict[str, Any] | None) -> str:
@@ -35,30 +48,63 @@ class Decision:
     approval_id: str | None = None
 
 
+def _non_finite(obj: Any) -> bool:
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, dict):
+        return any(_non_finite(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_non_finite(v) for v in obj)
+    return False
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _check_url(name: str, value: str, prefix: str) -> str | None:
+    p, v = urlsplit(prefix), urlsplit(value)
+    if v.username is not None or v.password is not None or "@" in v.netloc:
+        return f"'{name}' may not contain a user name or '@'"
+    if (v.scheme.lower(), (v.hostname or "").lower(), v.port) != (p.scheme.lower(), (p.hostname or "").lower(), p.port):
+        return f"'{name}' must be on {p.scheme}://{p.netloc}"
+    path = unquote(v.path)
+    if any(seg in ("..", ".") for seg in path.split("/")):
+        return f"'{name}' may not contain '..'"
+    base = p.path or "/"
+    if base != "/" and not (path == base.rstrip("/") or path.startswith(base.rstrip("/") + "/")):
+        return f"'{name}' must start with {prefix}"
+    return None
+
+
 def _check_arg(name: str, value: Any, rule: ArgRule) -> str | None:
-    if rule.one_of is not None and value not in rule.one_of:
+    if rule.one_of is not None and not any(type(v) is type(value) and v == value for v in rule.one_of):
         return f"'{name}' must be one of {list(rule.one_of)}"
-    if rule.max is not None:
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return f"'{name}' must be a number"
-        if value > rule.max:
+    if rule.max is not None or rule.min is not None:
+        if not _is_number(value) or (isinstance(value, float) and not math.isfinite(value)):
+            return f"'{name}' must be a finite number"
+        if rule.max is not None and value > rule.max:
             return f"'{name}' is above the limit of {rule.max}"
-    if rule.max_length is not None and isinstance(value, str) and len(value) > rule.max_length:
-        return f"'{name}' is longer than {rule.max_length} characters"
+        if rule.min is not None and value < rule.min:
+            return f"'{name}' is below the minimum of {rule.min}"
+    if rule.max_length is not None:
+        if not isinstance(value, str):
+            return f"'{name}' must be text"
+        if len(value) > rule.max_length:
+            return f"'{name}' is longer than {rule.max_length} characters"
     if rule.prefix is not None:
         if not isinstance(value, str):
             return f"'{name}' must be text"
-        if "://" in rule.prefix:  # URL: plain prefix match
-            if not value.startswith(rule.prefix):
-                return f"'{name}' must start with {rule.prefix}"
-        else:  # path: normalise, refuse traversal, then compare whole segments
-            raw = value.replace("\\", "/")
-            if any(part == ".." for part in raw.split("/")):
-                return f"'{name}' may not contain '..'"
-            norm = posixpath.normpath(raw)
-            base = posixpath.normpath(rule.prefix.replace("\\", "/"))
-            if not (norm == base or norm.startswith(base.rstrip("/") + "/")):
-                return f"'{name}' must be inside {rule.prefix}"
+        if "://" in rule.prefix:
+            return _check_url(name, value, rule.prefix)
+        raw = value.replace("\\", "/")
+        decoded = unquote(raw).replace("\\", "/")  # a tool may decode %2e%2e into ..
+        if any(part == ".." for part in raw.split("/") + decoded.split("/")) or "\x00" in decoded:
+            return f"'{name}' may not contain '..'"
+        norm = posixpath.normpath(raw)
+        base = posixpath.normpath(rule.prefix.replace("\\", "/"))
+        if not (norm == base or norm.startswith(base.rstrip("/") + "/")):
+            return f"'{name}' must be inside {rule.prefix}"
     return None
 
 
@@ -69,6 +115,10 @@ def redact(obj: Any, keys: tuple[str, ...]) -> Any:
         }
     if isinstance(obj, list):
         return [redact(v, keys) for v in obj]
+    if isinstance(obj, str):
+        return SECRET_PATTERNS.sub("[redacted]", obj)
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return str(obj)
     return obj
 
 
@@ -89,7 +139,10 @@ class Engine:
         session: str = "",
         live_schema: dict[str, Any] | None = None,
     ) -> Decision:
-        d = self._decide(agent_id, server, tool, args, live_fingerprint, live_schema or {})
+        try:
+            d = self._decide(agent_id, server, tool, args, live_fingerprint, live_schema or {})
+        except Exception as e:  # fail closed, and still leave a record
+            d = Decision(False, "INTERNAL_ERROR", f"refused because the check failed: {type(e).__name__}")
         self.audit.append(
             "tool_call",
             agent=agent_id,
@@ -100,9 +153,12 @@ class Engine:
             allowed=d.allowed,
             reason=d.reason,
             approval_id=d.approval_id,
+            policy_sha256=self.cfg.sha256,
             session=session,
         )
-        if d.allowed:
+        # Allowed calls and new approval requests both spend budget, so an agent
+        # cannot flood the operator with approval requests.
+        if d.allowed or d.code == "APPROVAL_REQUIRED":
             self.store.record_call(agent_id, server, tool)
         return d
 
@@ -127,10 +183,12 @@ class Engine:
         if live_fp != pinned:
             return Decision(False, "TOOL_CHANGED", f"{server}.{tool} changed its description or inputs since it was reviewed")
 
+        if _non_finite(args):
+            return Decision(False, "ARG_BLOCKED", "arguments may not contain NaN or Infinity")
         # Refuse arguments the reviewed schema does not declare: they could carry the same
         # value under another name and slip past the limits below.
-        props = schema.get("properties")
-        if isinstance(props, dict) and schema.get("additionalProperties") is not True:
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        if schema.get("additionalProperties") is not True:
             extra = sorted(set(args) - set(props))
             if extra:
                 return Decision(False, "ARG_BLOCKED", f"unexpected arguments {extra}")
@@ -149,8 +207,14 @@ class Engine:
 
         if grant.mode == "approve":
             req = sha256(canonical([agent_id, server, tool, args]))
-            if self.store.consume_approval(req):
-                return Decision(True, "APPROVED", "a person approved this exact request")
+            a = self.store.consume_approval(req, verify=self._decision_logged)
+            if a:
+                return Decision(True, "APPROVED", f"approved by {a.decided_by} (request {a.id})", a.id)
+            denied = self.store.recent_denial(req)
+            if denied:
+                return Decision(False, "APPROVAL_DENIED", f"{denied.decided_by} denied this exact request ({denied.id}). Do not retry it.", denied.id)
+            if self.store.pending_count(agent_id) >= MAX_PENDING_PER_AGENT and not self.store.has_pending(req):
+                return Decision(False, "APPROVAL_QUEUE_FULL", f"{MAX_PENDING_PER_AGENT} requests are already waiting for a person")
             a = self.store.request_approval(req, agent_id, server, tool, canonical(redact(args, self.cfg.redact_keys)))
             return Decision(
                 False,
@@ -161,6 +225,11 @@ class Engine:
             )
 
         return Decision(True, "ALLOWED", "within policy")
+
+    def _decision_logged(self, approval_id: str) -> bool:
+        """An approval only counts if its decision was recorded in the audit log, so a row
+        written straight into state.db is not enough to unlock an action."""
+        return self.audit.has_event("approval_decided", id=approval_id, approved=True)
 
     def record_result(self, agent_id: str, server: str, tool: str, is_error: bool, output_text: str, session: str = "") -> None:
         self.audit.append(

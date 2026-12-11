@@ -6,7 +6,7 @@ passes through it, so you decide who the agent is, what it may touch, what needs
 a tamper-evident record of everything it did.
 
 It is built to produce the evidence asked for in **CERT-In's AI Security Auditing Guidelines v1.0**
-(CISG-2026-04, 4 Nov 2026), section 9.7 "Agentic AI Security", and the agent tests in section 10.4.
+(4 Nov 2026), section 9.7 "Agentic AI Security", and the agent tests in section 10.4.
 
 > Status: v0.1, early. Tested on Windows and Python 3.12 with the MCP Python SDK 2.3. Use it, break it, open issues.
 
@@ -31,7 +31,9 @@ It is built to produce the evidence asked for in **CERT-In's AI Security Auditin
 ## Quick start (5 minutes, uses a built-in fake tool server)
 
 ```bash
-pip install git+https://github.com/thirthpatel2-web/niyantra   # or: pip install -e . from a clone
+git clone https://github.com/thirthpatel2-web/niyantra && cd niyantra
+python -m venv .venv && .venv/Scripts/pip install -e .   # Linux/macOS: .venv/bin/pip
+# then use .venv/Scripts/niyantra (or activate the venv)
 niyantra init                      # writes niyantra.toml, an example policy
 niyantra token helpdesk            # prints the agent's credential once
 niyantra pin support               # review the demo server's tools and approve them
@@ -39,13 +41,14 @@ niyantra check                     # shows agents, tools and warnings
 niyantra selftest                  # runs the CERT-In 10.4 agent attacks
 ```
 
-Connect an MCP client (for example Claude Desktop's `claude_desktop_config.json`):
+Connect an MCP client (for example Claude Desktop's `claude_desktop_config.json`). Use the full path
+to the `niyantra` program inside your venv; MCP clients do not see an activated venv:
 
 ```json
 {
   "mcpServers": {
     "helpdesk-tools": {
-      "command": "niyantra",
+      "command": "C:/path/to/niyantra/.venv/Scripts/niyantra.exe",
       "args": ["-c", "C:/path/to/niyantra.toml", "run", "--agent", "helpdesk"],
       "env": { "NIYANTRA_AGENT_TOKEN": "nyt_..." }
     }
@@ -89,29 +92,44 @@ args = { path = { prefix = "/data/tickets/" } }
 server = "support"
 tool = "refund"
 mode = "approve"                   # a person must approve each request
-args = { amount = { max = 2000 } }
+args = { amount = { min = 1, max = 2000 } }
 ```
 
-Argument rules: `prefix` (paths are normalised and `..` is refused; URLs are matched as text),
-`one_of`, `max`, `max_length`. An argument that has a rule must be given explicitly, and arguments
-the tool's reviewed schema does not declare are refused.
+Argument rules: `prefix` (paths are normalised and `..`, including `%2e%2e`, is refused; for URLs the
+scheme, host and port must match exactly), `one_of` (exact type and value), `min`, `max` (finite
+numbers only), `max_length` (text only). An argument that has a rule must be given explicitly.
+Arguments the tool's reviewed schema does not declare are refused, unless the schema itself sets
+`additionalProperties: true`. Unknown keys and wrong types in the policy file are errors, so a typo
+cannot silently remove a limit.
 
 ## Honest limits (read before relying on it)
 
 - **Not a certificate.** It gives an auditor evidence for section 9.7 controls. Risk tiering, model
   testing, data governance, 6-hour incident reporting and the organisational parts of the guidelines
   are yours to handle.
-- **The log is tamper-evident, not tamper-proof.** Someone with write access to the state folder can
-  rewrite the whole chain. Keep the state folder out of the agent's reach, and send the head hash
-  (`niyantra verify`) to someone outside the machine regularly.
+- **The log is tamper-evident, not tamper-proof.** Edits, deletions and cut-off entries are detected,
+  but someone with write access to the state folder can rewrite the whole chain and its head file.
+  Keep the state folder out of the agent's reach, copy the head hash (`niyantra verify`) somewhere
+  off the machine regularly, and check it later with `niyantra verify --anchor <hash>`.
 - **Run the agent as a different OS user from the state folder** if you can. If the agent can edit
   `niyantra.toml` or `.niyantra/`, it can change its own rules.
-- **Tool outputs are not inspected.** Prompt injection arriving inside tool results is not filtered.
+- **Tool outputs are not inspected,** and are logged only as a hash and length. Prompt injection
+  arriving inside tool results is not filtered.
+- **Secret redaction is pattern-based:** argument names like `password` or `token` and common key
+  formats (`sk-...`, `ghp_...`, `AKIA...`, JWTs, `Bearer ...`) are redacted. A password typed in free
+  text is not. Set `log_arguments = false` if that matters.
+- **Approvers are identified by their OS account,** not by a separate sign-in. Anyone who can run
+  `niyantra approve` on the machine can approve. Approvals count only if their decision is in the log.
+- **Policy changes are not logged as events,** but every logged call records the SHA-256 of the policy
+  file in force, so a change shows up as a new hash.
+- **The self-test checks niyantra's mechanisms on a demo policy,** not your own agents.
 - **Path rules work on text**, not the real file system: they do not follow symlinks, and they are
   case-sensitive.
-- **Approvals are exact-match** for 15 minutes and single-use.
-- **Not built yet:** agent-to-agent delegation controls (9.9), rollback (9.7), HTTP transport, a web
-  dashboard, alerts.
+- **Approvals are exact-match,** single-use and expire after 15 minutes. A denied request is reported
+  to the agent as denied. Up to 20 requests per agent can wait at once, and new requests spend the
+  agent's per-minute budget.
+- **Not built yet:** agent-to-agent delegation controls (9.9), rollback (9.7), authentication of remote
+  tool servers and HTTP transport, host time-sync checks, a web dashboard, alerts.
 
 ## Development
 

@@ -42,7 +42,7 @@ max_per_day = 3
 server = "support"
 tool = "refund"
 mode = "approve"
-args = { amount = { max = 2000 } }
+args = { amount = { min = 1, max = 2000 } }
 """
 
 
