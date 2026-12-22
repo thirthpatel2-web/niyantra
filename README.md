@@ -1,5 +1,7 @@
 # niyantra
 
+[![tests](https://github.com/thirthpatel2-web/niyantra/actions/workflows/test.yml/badge.svg)](https://github.com/thirthpatel2-web/niyantra/actions/workflows/test.yml)
+
 **A control layer between AI agents and their tools.** niyantra sits between an agent (Claude, Cursor,
 your own LangGraph app, anything that speaks MCP) and the MCP tool servers it uses. Every tool call
 passes through it, so you decide who the agent is, what it may touch, what needs a human, and you keep
@@ -8,7 +10,7 @@ a tamper-evident record of everything it did.
 It is built to produce the evidence asked for in **CERT-In's AI Security Auditing Guidelines v1.0**
 (4 Nov 2026), section 9.7 "Agentic AI Security", and the agent tests in section 10.4.
 
-> Status: v0.1, early. Tested on Windows and Python 3.12 with the MCP Python SDK 2.3. Use it, break it, open issues.
+> Status: v0.1.1, early. Tested on Windows and Python 3.12 with the MCP Python SDK 2.3. Use it, break it, open issues.
 
 ## What it does
 
